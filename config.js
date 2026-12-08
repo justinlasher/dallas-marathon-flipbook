@@ -9,5 +9,5 @@
 // but someone could copy yours and use up its rate limit. Create a separate
 // Mapillary app just for this site so you can revoke it on its own.
 window.APP_CONFIG = {
-  mapillaryToken: '',
+  mapillaryToken: 'MLY|30091845867088013|115d761f384736b7a670d345d094e175',
 };
