@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dallas Marathon Course Flipbook</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;700;800&family=Inter:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><b>Dallas Marathon</b><span>course flipbook</span></div>
+  <div class="seg" role="radiogroup" aria-label="Route" id="routeSeg">
+    <button data-route="half" class="half" aria-pressed="false">Half · 13.1</button>
+    <button data-route="full" class="full" aria-pressed="true">Full · 26.2</button>
+  </div>
+  <button class="ghost" id="tokenBtn" title="Mapillary token">Token</button>
+</header>
+
+<main class="stage">
+  <section class="viewer" id="viewer">
+    <canvas class="layer on" id="view" aria-label="Street-level view of the course"></canvas>
+    <div class="nogap" id="gap" hidden>
+      <strong>No street-level imagery here</strong>
+      <span id="gapTxt">The flipbook will pick up again shortly.</span>
+    </div>
+    <div class="hud tl">
+      <div class="mile"><span id="hudMile">0.00</span><small>mi</small></div>
+      <div class="clock" id="hudClock">0:00:00</div>
+    </div>
+    <div class="hud tr">
+      <div><small>Pace</small><b id="hudPace">10:00</b>/mi</div>
+      <div><small>Projected finish</small><b id="hudFinish">—</b></div>
+    </div>
+    <div class="hud bl credit" id="credit"></div>
+    <div class="buffer" id="buffer" hidden>Buffering…</div>
+    <div class="loading" id="loading" hidden>
+      <div class="bar"><i id="loadBar"></i></div>
+      <span id="loadTxt">Scanning Mapillary coverage…</span>
+    </div>
+  </section>
+
+  <aside class="side">
+    <div id="map" class="map"></div>
+    <div class="cov" id="covTxt"></div>
+  </aside>
+</main>
+
+<section class="controls">
+  <div class="row transport">
+    <button class="play" id="playBtn" aria-label="Play">▶</button>
+    <div class="profile" id="profile" title="Click to jump">
+      <svg id="profSvg"></svg>
+    </div>
+  </div>
+  <div class="row">
+    <div class="group">
+      <label>Pace</label>
+      <div class="chips" id="paceChips"></div>
+      <input type="range" id="paceRange" min="270" max="1200" step="5" aria-label="Custom pace">
+    </div>
+    <div class="group">
+      <label>Playback</label>
+      <div class="chips" id="speedChips"></div>
+      <div class="note" id="watchLen"></div>
+    </div>
+    <div class="group">
+      <label>Jump to mile</label>
+      <div class="chips" id="mileChips"></div>
+    </div>
+  </div>
+  <p class="keys">Space play/pause · ←/→ 0.1 mi (Shift 1 mi) · [ / ] pace · H / F route</p>
+</section>
+
+<dialog id="tokenDlg">
+  <form method="dialog" id="tokenForm">
+    <h2>Connect Mapillary</h2>
+    <p>Street imagery comes from <a href="https://www.mapillary.com" target="_blank" rel="noopener">Mapillary</a> (CC BY-SA). Create a free app at
+      <a href="https://www.mapillary.com/dashboard/developers" target="_blank" rel="noopener">mapillary.com/dashboard/developers</a>
+      and paste its <b>client token</b> (starts with <code>MLY|</code>). It is stored only in this browser.</p>
+    <input id="tokenInput" placeholder="MLY|1234…|abcd…" autocomplete="off" spellcheck="false">
+    <p class="err" id="tokenErr"></p>
+    <div class="actions">
+      <button value="demo" class="ghost" id="demoBtn">Try demo frames</button>
+      <button value="save" class="primary" id="saveBtn">Load imagery</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="data/routes.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
