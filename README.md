@@ -26,13 +26,17 @@ It can't run as a claude.ai artifact: artifacts block requests and images from o
    Greenville & Ross (mile 7.8), joined to the full course where it comes back to the same point (mile 20.9).
    Displayed distances are scaled to the certified 42.195 km / 21.0975 km. Swap in a 2026 GPX and rerun
    `python3 tools/build_routes.py course.gpx out.json` if the course changes.
-2. **Coverage scan.** The browser asks the Mapillary Graph API (`/images?bbox=…`) for every ~400 m cell
-   along the course, about 125 requests for the full course.
+2. **Coverage scan.** The browser downloads Mapillary's coverage vector tiles (z14, about 15 tiles for the
+   full course, CDN-cached) from `tiles.mapillary.com`, and decodes them with a small built-in protobuf
+   reader. Each tile lists every photo's position, heading, date and sequence. A tile that fails is skipped
+   and reported; it doesn't abort the load.
 3. **Frame selection.** The course is resampled every 8 m. Each point gets the best photo within 20 m:
    close to the line, within 55° of the running direction, recent, and from the same capture sequence as
    the previous pick (less flicker). Earlier photos are never reused (no A–B–A jitter). 360° panoramas are
    cropped to a 100° view facing the running direction.
-4. **Playback.** Speed = (1 mile / pace) × playback multiplier. Frames are shown at most 12 per second,
+4. **Photo URLs on demand.** For the stretch about to play, URLs are looked up 50 at a time
+   (`/images?image_ids=…`), falling back to one-by-one lookups for any the batch call misses.
+5. **Playback.** Speed = (1 mile / pace) × playback multiplier. Frames are shown at most 12 per second,
    and the 8 seconds ahead are prefetched. If the next frame hasn't arrived, the clock waits (*Buffering*)
    so the pace stays honest.
 

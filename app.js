@@ -8,13 +8,11 @@ const OFFICIAL = { full: 42195, half: 21097.5 };        // certified distances (
 const STEP = 8;            // station spacing along the GPX line (m)
 const MATCH_R = 20;        // max image distance from the course line (m)
 const HEAD_MAX = 55;       // max angle between a flat photo and the running direction (deg)
-const CELL = 0.004;        // API search bbox cell (deg), well under Mapillary's bbox size limit
 const FPS_CAP = 12;        // max distinct frames shown per second
 const LOOKAHEAD_S = 8;     // seconds of playback to prefetch
 const PANO_FOV = 100;      // horizontal field of view cut from 360° panoramas (deg)
 const PANO_YAW_OFFSET = 0; // calibration if pano centre ≠ compass angle
 const API = 'https://graph.mapillary.com';
-const FIELDS = 'id,computed_geometry,geometry,computed_compass_angle,compass_angle,captured_at,is_pano,sequence,creator,thumb_1024_url,thumb_2048_url';
 
 const PACES = [['Elite', 285], ['6:00', 360], ['7:00', 420], ['8:00', 480], ['9:00', 540], ['10:00', 600], ['12:00', 720], ['15:00', 900], ['Walk', 1200]];
 const SPEEDS = [10, 30, 60, 120, 300];
@@ -84,52 +82,120 @@ const R = () => routes[S.route];
 const stationAt = pos => Math.min(R().st.length - 1, Math.max(0, Math.floor(pos / R().k / STEP)));
 
 // ---------- Mapillary data ----------
-const cellCache = new Map();   // "i,j" -> Promise<images[]>
+// Coverage comes from Mapillary's vector tiles (one z14 tile ≈ 2 km square, CDN-cached):
+// each lists every photo's position, heading, date and sequence. Photo URLs are looked up
+// later, in small batches, only for the stretch about to play.
+const tileCache = new Map();   // "x,y" -> Promise<images[]>
 const imgById = new Map();
+const TZ = 14;
 
-function cellsFor(route) {
-  const keys = new Set();
-  for (const s of route.st) for (const dy of [-0.00025, 0.00025]) for (const dx of [-0.0003, 0.0003])
-    keys.add(`${Math.floor((s.lat + dy) / CELL)},${Math.floor((s.lon + dx) / CELL)}`);
+const lon2x = (lon, n) => (lon + 180) / 360 * n;
+const lat2y = (lat, n) => (1 - Math.asinh(Math.tan(rad(lat))) / Math.PI) / 2 * n;
+function tilesFor(route) {
+  const n = 2 ** TZ, keys = new Set();
+  for (const s of route.st) for (const dy of [-0.0003, 0.0003]) for (const dx of [-0.0003, 0.0003])
+    keys.add(`${Math.floor(lon2x(s.lon + dx, n))},${Math.floor(lat2y(s.lat + dy, n))}`);
   return [...keys];
 }
 
-async function apiGet(url) {
+async function fetchT(url, ms = 20000) {
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms);
+  try { return await fetch(url, { signal: ac.signal }); } finally { clearTimeout(t); }
+}
+const authErr = () => Object.assign(new Error('Mapillary rejected the token.'), { auth: true });
+async function getWithRetry(url, as) {
+  let lastErr;
   for (let attempt = 0; attempt < 3; attempt++) {
-    const r = await fetch(url);
-    if (r.status === 401 || r.status === 403) throw Object.assign(new Error('Mapillary rejected the token.'), { auth: true });
-    if (r.ok) return r.json();
-    await new Promise(res => setTimeout(res, 600 * (attempt + 1)));
+    try {
+      const r = await fetchT(url);
+      if (r.status === 401 || r.status === 403) throw authErr();
+      if (r.status === 204 || r.status === 404) return null;           // empty tile
+      if (r.ok) return as === 'buf' ? r.arrayBuffer() : r.json();
+      if (r.status < 500 && r.status !== 429) throw Object.assign(new Error(`HTTP ${r.status}`), { final: true }); // won't improve on retry
+      lastErr = new Error(`HTTP ${r.status}`);
+    } catch (e) { if (e.auth || e.final) throw e; lastErr = e; }
+    await new Promise(res => setTimeout(res, 500 * (attempt + 1)));
   }
-  throw new Error('Mapillary request failed');
+  throw lastErr;
 }
 
-function fetchCell(key) {
-  if (cellCache.has(key)) return cellCache.get(key);
-  const [i, j] = key.split(',').map(Number);
-  const bbox = [j * CELL, i * CELL, (j + 1) * CELL, (i + 1) * CELL].map(v => v.toFixed(6)).join(',');
-  const pr = (async () => {
-    let url = `${API}/images?access_token=${encodeURIComponent(S.token)}&fields=${FIELDS}&bbox=${bbox}&limit=2000`;
-    const out = [];
-    for (let page = 0; url && page < 4; page++) {
-      const js = await apiGet(url);
-      for (const o of js.data || []) {
-        const g = (o.computed_geometry || o.geometry)?.coordinates;
-        if (!g) continue;
-        const im = {
-          id: o.id, lat: g[1], lon: g[0],
-          heading: o.computed_compass_angle ?? o.compass_angle ?? 0,
-          t: o.captured_at, pano: !!o.is_pano, seq: o.sequence, by: o.creator?.username || '',
-          url: o.is_pano ? (o.thumb_2048_url || o.thumb_1024_url) : (o.thumb_1024_url || o.thumb_2048_url),
-        };
-        if (im.url) { out.push(im); imgById.set(im.id, im); }
-      }
-      url = js.paging?.next || null;
+// Minimal Mapbox Vector Tile (protobuf) reader: just what the "image" point layer needs.
+function readMVT(buf) {
+  const b = new Uint8Array(buf);
+  const varint = (p) => { let v = 0, s = 1, c; do { c = b[p.i++]; v += (c & 127) * s; s *= 128; } while (c & 128); return v; };
+  const bigVarint = (p) => { let v = 0n, s = 0n, c; do { c = b[p.i++]; v |= BigInt(c & 127) << s; s += 7n; } while (c & 128); return v; };
+  const skip = (p, wt) => { if (wt === 0) varint(p); else if (wt === 1) p.i += 8; else if (wt === 2) p.i += varint(p); else if (wt === 5) p.i += 4; };
+  const str = (p, len) => new TextDecoder().decode(b.subarray(p.i, p.i += len));
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const layers = {};
+  const p = { i: 0 };
+  while (p.i < b.length) {
+    const tag = varint(p), f = Math.floor(tag / 8), wt = tag & 7;
+    if (f !== 3 || wt !== 2) { skip(p, wt); continue; }
+    const end = varint(p) + p.i, L = { name: '', extent: 4096, keys: [], values: [], feats: [] };
+    while (p.i < end) {
+      const t2 = varint(p), f2 = Math.floor(t2 / 8), w2 = t2 & 7;
+      if (f2 === 1) L.name = str(p, varint(p));
+      else if (f2 === 3) L.keys.push(str(p, varint(p)));
+      else if (f2 === 5) L.extent = varint(p);
+      else if (f2 === 4) {
+        const ve = varint(p) + p.i; let val = null;
+        while (p.i < ve) {
+          const t3 = varint(p), f3 = Math.floor(t3 / 8), w3 = t3 & 7;
+          if (f3 === 1) val = str(p, varint(p));
+          else if (f3 === 2) { val = dv.getFloat32(p.i, true); p.i += 4; }
+          else if (f3 === 3) { val = dv.getFloat64(p.i, true); p.i += 8; }
+          else if (f3 === 4 || f3 === 5) { const v = bigVarint(p); val = f3 === 4 ? BigInt.asIntN(64, v) : v; }
+          else if (f3 === 6) { const v = bigVarint(p); val = (v >> 1n) ^ -(v & 1n); }
+          else if (f3 === 7) val = !!varint(p);
+          else skip(p, w3);
+        }
+        L.values.push(val);
+      } else if (f2 === 2) {
+        const fe = varint(p) + p.i, F = { tags: [], geom: [] };
+        while (p.i < fe) {
+          const t3 = varint(p), f3 = Math.floor(t3 / 8), w3 = t3 & 7;
+          if ((f3 === 2 || f3 === 4) && w3 === 2) { const pe = varint(p) + p.i, arr = f3 === 2 ? F.tags : F.geom; while (p.i < pe) arr.push(varint(p)); }
+          else skip(p, w3);
+        }
+        L.feats.push(F);
+      } else skip(p, w2);
     }
-    return out;
-  })();
-  pr.catch(() => cellCache.delete(key));
-  cellCache.set(key, pr);
+    layers[L.name] = L;
+  }
+  return layers;
+}
+
+function imagesFromTile(buf, tx, ty) {
+  const L = readMVT(buf).image;
+  if (!L) return [];
+  const n = 2 ** TZ, out = [];
+  for (const F of L.feats) {
+    const pr = {};
+    for (let i = 0; i + 1 < F.tags.length; i += 2) pr[L.keys[F.tags[i]]] = L.values[F.tags[i + 1]];
+    if (pr.id == null) continue;
+    // Point geometry: MoveTo(1) with count, then zigzag dx, dy.
+    const g = F.geom; if (g.length < 3) continue;
+    const zz = v => (v >>> 1) ^ -(v & 1);
+    const px = zz(g[1]), py = zz(g[2]);
+    const lon = (tx + px / L.extent) / n * 360 - 180;
+    const lat = deg(Math.atan(Math.sinh(Math.PI * (1 - 2 * (ty + py / L.extent) / n))));
+    const num = v => typeof v === 'bigint' ? Number(v) : v;
+    out.push({
+      id: String(pr.id), lat, lon, heading: num(pr.compass_angle) ?? 0, t: num(pr.captured_at),
+      pano: !!pr.is_pano, seq: pr.sequence_id != null ? String(pr.sequence_id) : null, by: '', url: null,
+    });
+  }
+  return out;
+}
+
+function fetchTile(key) {
+  if (tileCache.has(key)) return tileCache.get(key);
+  const [x, y] = key.split(',').map(Number);
+  const pr = getWithRetry(`https://tiles.mapillary.com/maps/vtp/mly1_public/2/${TZ}/${x}/${y}?access_token=${encodeURIComponent(S.token)}`, 'buf')
+    .then(buf => buf ? imagesFromTile(buf, x, y) : []);
+  pr.catch(() => tileCache.delete(key));
+  tileCache.set(key, pr);
   return pr;
 }
 
@@ -149,25 +215,33 @@ function demoImages(route) {
   return out;
 }
 
-async function loadImagery(route) {
-  if (route.frames) return;
-  showLoading(true, 0, S.demo ? 'Building demo frames…' : 'Scanning Mapillary coverage…');
-  let imgs;
-  if (S.demo) imgs = demoImages(route);
-  else {
-    const cells = cellsFor(route);
-    let done = 0;
-    const all = new Map();
-    await pool(cells, 6, async key => {
-      const list = await fetchCell(key);
-      for (const im of list) all.set(im.id, im);
-      done++;
-      showLoading(true, done / cells.length, `Scanning Mapillary coverage… ${done}/${cells.length} areas, ${all.size.toLocaleString()} photos`);
-    });
-    imgs = [...all.values()];
-  }
-  buildFrames(route, imgs);
-  showLoading(false);
+function loadImagery(route) {
+  if (route.frames) return Promise.resolve();
+  if (route.loading) return route.loading;                 // one scan per route at a time
+  route.loading = (async () => {
+    showLoading(true, 0, S.demo ? 'Building demo frames…' : 'Finding street photos along the course…');
+    let imgs, failed = 0;
+    if (S.demo) imgs = demoImages(route);
+    else {
+      const tiles = tilesFor(route), all = new Map();
+      let done = 0, authFail = null;
+      await pool(tiles, 6, async key => {
+        if (authFail) return;
+        try { for (const im of await fetchTile(key)) all.set(im.id, im); }
+        catch (e) { if (e.auth) authFail = e; else failed++; }
+        done++;
+        showLoading(true, done / tiles.length, `Finding street photos along the course… ${done}/${tiles.length} map tiles, ${all.size.toLocaleString()} photos nearby${S.autoplay ? ' · will start playing when ready' : ''}`);
+      });
+      if (authFail) throw authFail;
+      if (failed === tiles.length) throw new Error('Mapillary did not respond');
+      imgs = [...all.values()];
+      for (const im of imgs) if (!imgById.has(im.id)) imgById.set(im.id, im);
+      imgs = imgs.map(im => imgById.get(im.id));               // share objects (and looked-up URLs) across routes
+    }
+    buildFrames(route, imgs);
+    route.failedTiles = failed;
+  })().finally(() => { route.loading = null; showLoading(false); });
+  return route.loading;
 }
 
 // Pick one photo per 8 m station: close to the line, facing the running direction, recent, same sequence as the last pick.
@@ -223,9 +297,10 @@ function buildFrames(route, imgs) {
 }
 
 // ---------- image loading ----------
-const cache = new Map(); // id -> {el, state: 'loading'|'ok'|'err'}
-let inflight = 0, queue = [];
-const MAX_INFLIGHT = 8;
+// Two steps per photo: look up its URL (batched Graph API call), then download it.
+const cache = new Map(); // id -> {el, state: 'resolving'|'loading'|'ok'|'err'}
+let inflight = 0, queue = [], needUrl = [], resolving = 0;
+const MAX_INFLIGHT = 8, BATCH = 50, MAX_RESOLVE = 2;
 
 function demoCanvas(d) {
   const c = document.createElement('canvas'); c.width = 960; c.height = 540;
@@ -250,17 +325,47 @@ function request(im) {
   const entry = { el: null, state: 'loading' };
   cache.set(im.id, entry);
   if (im.demo) { entry.el = demoCanvas(im.demo); entry.state = 'ok'; return; }
-  queue.push([im, entry]);
+  if (im.url) { queue.push([im, entry]); pump(); }
+  else { entry.state = 'resolving'; needUrl.push(im); resolveUrls(); }
+}
+
+async function resolveBatch(batch) {
+  const ids = batch.map(im => im.id).join(',');
+  const fields = 'id,thumb_1024_url,thumb_2048_url,creator';
+  let got = {};
+  try {
+    const js = await getWithRetry(`${API}/images?image_ids=${ids}&fields=${fields}&access_token=${encodeURIComponent(S.token)}`);
+    for (const o of js?.data || []) got[o.id] = o;
+  } catch (e) { if (e.auth) { onLoadError(e); return; } }
+  // Anything the batch call didn't return: ask for it on its own.
+  await Promise.all(batch.filter(im => !got[im.id]).map(async im => {
+    try { const o = await getWithRetry(`${API}/${im.id}?fields=${fields}&access_token=${encodeURIComponent(S.token)}`); if (o) got[im.id] = o; } catch { /* stays missing */ }
+  }));
+  for (const im of batch) {
+    const o = got[im.id], entry = cache.get(im.id);
+    if (o) { im.url = im.pano ? (o.thumb_2048_url || o.thumb_1024_url) : (o.thumb_1024_url || o.thumb_2048_url); im.by = o.creator?.username || ''; }
+    if (!entry || entry.state !== 'resolving') continue;     // dropped from the window meanwhile
+    if (im.url) { entry.state = 'loading'; queue.push([im, entry]); } else entry.state = 'err';
+  }
   pump();
 }
+function resolveUrls() {
+  while (resolving < MAX_RESOLVE && needUrl.length) {
+    const batch = needUrl.splice(0, BATCH);
+    resolving++;
+    resolveBatch(batch).finally(() => { resolving--; resolveUrls(); });
+  }
+}
+
 function pump() {
   while (inflight < MAX_INFLIGHT && queue.length) {
     const [im, entry] = queue.shift();
     inflight++;
     const el = new Image();
     el.decoding = 'async';
-    el.onload = () => { entry.el = el; entry.state = 'ok'; inflight--; pump(); };
-    el.onerror = () => { entry.state = 'err'; inflight--; pump(); };
+    const done = ok => { if (ok) entry.el = el; entry.state = ok ? 'ok' : 'err'; inflight--; pump(); };
+    el.onload = () => done(true);
+    el.onerror = () => done(false);
     el.src = im.url;
   }
 }
@@ -268,7 +373,7 @@ const ready = f => !f || !f.im || cache.get(f.im.id)?.state === 'ok' || cache.ge
 
 function trimCache(keep) {
   if (cache.size < 500) return;
-  for (const [id, e] of cache) { if (cache.size < 350) break; if (!keep.has(id) && e.state !== 'loading') cache.delete(id); }
+  for (const [id, e] of cache) { if (cache.size < 350) break; if (!keep.has(id) && (e.state === 'ok' || e.state === 'err')) cache.delete(id); }
 }
 
 // ---------- playback grid & prefetch ----------
@@ -290,6 +395,7 @@ function prefetch(force) {
   }
   // Drop queued (not yet started) downloads that fell out of the window, e.g. after a seek.
   queue = queue.filter(([im]) => { if (keep.has(im.id)) return true; cache.delete(im.id); return false; });
+  needUrl = needUrl.filter(im => { if (keep.has(im.id)) return true; cache.delete(im.id); return false; });
   for (const im of want) request(im);
   trimCache(keep);
 }
@@ -419,7 +525,7 @@ function initMap() {
 function drawMap() {
   const r = R();
   $('covTxt').textContent = r.frames
-    ? `${Math.round(r.coverage * 100)}% of the course has street imagery (${r.photos.toLocaleString()} photos). Dashed = no imagery. Click the map to jump.`
+    ? `${Math.round(r.coverage * 100)}% of the course has street imagery (${r.photos.toLocaleString()} photos). Dashed = no imagery.${r.failedTiles ? ` ${r.failedTiles} map tile(s) didn't load; reload to retry.` : ''} Click the map to jump.`
     : 'Click the map to jump.';
   if (!map) return;
   const color = r.name === 'half' ? '#2f63d6' : '#e0313d';
@@ -471,15 +577,17 @@ async function setRoute(name) {
   S.pos = bd < 40 ? best * STEP * r.k : oldFrac * r.total; // off the shared streets: same fraction of the race
   shown = null;
   renderControls(); drawProfile(); drawMap();
-  if (S.token || S.demo) {
-    try { await loadImagery(r); } catch (e) { return onLoadError(e); }
-    drawProfile(); drawMap(); prefetch(true);
-  }
+  if (S.token || S.demo) start();
 }
 document.querySelectorAll('#routeSeg button').forEach(b => b.addEventListener('click', () => setRoute(b.dataset.route)));
 
 function togglePlay() {
-  if (!R().frames) return openToken();
+  if (!R().frames) {
+    if (!S.token && !S.demo) return openToken();
+    S.autoplay = !S.autoplay;                    // start as soon as the scan finishes
+    $('loadTxt').textContent = S.autoplay ? 'Will start playing as soon as the photos are found…' : 'Finding street photos along the course…';
+    return;
+  }
   if (S.pos >= R().total) S.pos = 0;
   S.playing = !S.playing; S.buffering = false; hud();
 }
@@ -512,17 +620,29 @@ $('tokenForm').addEventListener('submit', async e => {
   e.preventDefault();
   const v = e.submitter?.value;
   if (v === 'demo') { S.demo = true; } else {
-    const t = $('tokenInput').value.trim();
+    let t = $('tokenInput').value.trim();
+    if (!t && /^MLY\|/.test(CFG_TOKEN)) { t = CFG_TOKEN; store.set('mly_token', null); }   // empty = use the site's token
     if (!/^MLY\|/.test(t)) { $('tokenErr').textContent = 'A Mapillary client token starts with MLY|'; return; }
-    S.token = t; S.siteToken = false; S.demo = false; store.set('mly_token', t);
+    S.siteToken = t === CFG_TOKEN; S.token = t; S.demo = false;
+    if (!S.siteToken) store.set('mly_token', t);
   }
   $('tokenDlg').close();
-  for (const r of Object.values(routes)) r.frames = null;
-  cache.clear(); cellCache.clear(); imgById.clear(); shown = null;
+  const key = `${S.demo}|${S.token}`;
+  if (key !== loadedWith) {                       // only rescan when the source actually changed
+    loadedWith = key;
+    for (const r of Object.values(routes)) { r.frames = null; r.loading = null; }
+    cache.clear(); tileCache.clear(); imgById.clear(); queue = []; needUrl = []; shown = null;
+  }
+  start();
+});
+let loadedWith = '';
+async function start() {
   try { await loadImagery(R()); } catch (err) { return onLoadError(err); }
   drawProfile(); drawMap(); prefetch(true);
-});
+  if (S.autoplay && R().frames) { S.autoplay = false; S.playing = true; S.buffering = false; hud(); }
+}
 function onLoadError(err) {
+  S.autoplay = false; S.playing = false;
   showLoading(false);
   const wasSite = S.siteToken;
   if (err.auth) { S.token = ''; S.siteToken = false; store.set('mly_token', null); }
@@ -559,7 +679,7 @@ drawProfile();
 drawMap();
 hud();
 requestAnimationFrame(tick);
-if (new URLSearchParams(location.search).has('demo')) { S.demo = true; setRoute(S.route); }
-else if (S.token) loadImagery(R()).then(() => { drawProfile(); drawMap(); prefetch(true); }, onLoadError);
-else openToken();
+if (new URLSearchParams(location.search).has('demo')) S.demo = true;
+loadedWith = `${S.demo}|${S.token}`;
+if (S.token || S.demo) start(); else openToken();
 }
