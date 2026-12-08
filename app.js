@@ -468,7 +468,7 @@ function hud() {
   head?.setAttribute('transform', `translate(${x},0)`);
   const s = R().st[stationAt(S.pos)];
   runner?.setLatLng([s.lat, s.lon]);
-  if (map && runner && !map.getBounds().pad(-0.1).contains(runner.getLatLng())) map.panTo(runner.getLatLng(), { animate: false });
+  if (map && map._loaded && runner && !map.getBounds().pad(-0.1).contains(runner.getLatLng())) map.panTo(runner.getLatLng(), { animate: false });
 }
 
 let profW = 0, head = null;
@@ -511,6 +511,8 @@ let map = null, runner = null, routeLayer = null;
 function initMap() {
   if (!window.L) { $('map').textContent = 'Map unavailable offline.'; return; }
   map = L.map('map', { zoomControl: true, attributionControl: true });
+  const st = R().st;  // a map has no bounds until it has a view; set one before anything asks for it
+  map.fitBounds(L.latLngBounds(st.map(s => [s.lat, s.lon])), { padding: [12, 12] });
   L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
     maxZoom: 19, subdomains: 'abcd', attribution: '© OpenStreetMap contributors © CARTO',
   }).addTo(map);
