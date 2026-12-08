@@ -75,8 +75,11 @@ const S = {
   playing: false,
   buffering: false,
   token: store.get('mly_token') || '',
+  siteToken: false,     // true while using the token from config.js
   demo: false,
 };
+const CFG_TOKEN = String(window.APP_CONFIG?.mapillaryToken || '').trim();
+if (!S.token && /^MLY\|/.test(CFG_TOKEN)) { S.token = CFG_TOKEN; S.siteToken = true; }
 const R = () => routes[S.route];
 const stationAt = pos => Math.min(R().st.length - 1, Math.max(0, Math.floor(pos / R().k / STEP)));
 
@@ -499,7 +502,8 @@ function showLoading(on, frac = 0, txt = '') {
   if (txt) $('loadTxt').textContent = txt;
 }
 function openToken(msg = '') {
-  $('tokenInput').value = S.token;
+  $('tokenInput').value = S.siteToken ? '' : S.token; // don't echo the site token
+  $('tokenInput').placeholder = S.siteToken ? 'Using this site\'s built-in token. Paste your own to override.' : 'MLY|1234…|abcd…';
   $('tokenErr').textContent = msg;
   if (!$('tokenDlg').open) $('tokenDlg').showModal();
 }
@@ -510,7 +514,7 @@ $('tokenForm').addEventListener('submit', async e => {
   if (v === 'demo') { S.demo = true; } else {
     const t = $('tokenInput').value.trim();
     if (!/^MLY\|/.test(t)) { $('tokenErr').textContent = 'A Mapillary client token starts with MLY|'; return; }
-    S.token = t; S.demo = false; store.set('mly_token', t);
+    S.token = t; S.siteToken = false; S.demo = false; store.set('mly_token', t);
   }
   $('tokenDlg').close();
   for (const r of Object.values(routes)) r.frames = null;
@@ -520,8 +524,9 @@ $('tokenForm').addEventListener('submit', async e => {
 });
 function onLoadError(err) {
   showLoading(false);
-  if (err.auth) { S.token = ''; store.set('mly_token', null); }
-  openToken(err.auth ? 'Mapillary rejected that token. Check it is the client token for your app.' : `Could not load imagery: ${err.message}. Check your connection and try again.`);
+  const wasSite = S.siteToken;
+  if (err.auth) { S.token = ''; S.siteToken = false; store.set('mly_token', null); }
+  openToken(err.auth ? (wasSite ? 'This site\'s built-in Mapillary token was rejected. Paste your own client token, or update config.js.' : 'Mapillary rejected that token. Check it is the client token for your app.') : `Could not load imagery: ${err.message}. Check your connection and try again.`);
 }
 
 // ---------- main loop ----------

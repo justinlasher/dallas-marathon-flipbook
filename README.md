@@ -11,6 +11,9 @@ Serve the folder over HTTP (opening the file straight from disk also works, but 
 
 - Paste a Mapillary **client token** (`MLY|…`). Get one free at mapillary.com/dashboard/developers by registering an app.
   The token is stored only in the browser's localStorage.
+- **Or set a site-wide token** so nobody gets prompted: put it in `config.js` (`mapillaryToken: 'MLY|…'`).
+  It's public: every visitor's browser downloads it. Use a Mapillary app made just for this site so you can
+  revoke it on its own. A visitor's own token (Token button) overrides it.
 - `?demo` runs the player on generated placeholder frames, with no token.
 
 Static files only, so it deploys to any static host (GitHub Pages, Netlify, S3…).
