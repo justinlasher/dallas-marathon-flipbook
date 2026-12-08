@@ -31,14 +31,26 @@ It can't run as a claude.ai artifact: artifacts block requests and images from o
    reader. Each tile lists every photo's position, heading, date and sequence. A tile that fails is skipped
    and reported; it doesn't abort the load.
 3. **Frame selection.** The course is resampled every 8 m. Each point gets the best photo within 20 m:
-   close to the line, within 55° of the running direction, recent, and from the same capture sequence as
-   the previous pick (less flicker). Earlier photos are never reused (no A–B–A jitter). 360° panoramas are
-   cropped to a 100° view facing the running direction.
-4. **Photo URLs on demand.** For the stretch about to play, URLs are looked up 50 at a time
-   (`/images?image_ids=…`), falling back to one-by-one lookups for any the batch call misses.
+   close to the line, facing within 40° of the running direction, recent, good Mapillary quality score, and
+   from the same capture sequence as the previous pick (less flicker). Earlier photos are never reused
+   (no A–B–A jitter). 360° panoramas are cropped to a 100° view facing the running direction.
+4. **Heading check.** The heading stored in the coverage tiles is the device's raw compass, and on this
+   course about 30% of photos are off by more than 45° (photos that really face a storefront claim to face
+   down the road). So before a photo is drawn, its URL is looked up together with Mapillary's computed
+   heading (`/images?image_ids=…`, 50 at a time). A photo that actually faces off the course is never shown,
+   and that stretch is re-picked. Headings are checked twice as far ahead as photos are downloaded, and
+   verified headings are remembered in the browser, so return visits start correct.
 5. **Playback.** Speed = (1 mile / pace) × playback multiplier. Frames are shown at most 12 per second,
    and the 8 seconds ahead are prefetched. If the next frame hasn't arrived, the clock waits (*Buffering*)
    so the pace stays honest.
+
+## Keys
+
+Only Mapillary needs a key. The map tiles (CARTO/OpenStreetMap), Leaflet and the fonts need none.
+
+- Create a Mapillary account: https://www.mapillary.com/signup
+- Register an app and copy its **client token** (`MLY|…`): https://www.mapillary.com/dashboard/developers
+  Each registered app gets its own token, so make one per site or tester and revoke them separately.
 
 ## Controls
 
@@ -54,7 +66,7 @@ change the UI. Map tiles © OpenStreetMap contributors, © CARTO.
 
 - Coverage depends on what people have uploaded. Trail sections around White Rock Lake are the most likely
   gaps; they appear dashed on the map and grey on the profile.
-- `PANO_YAW_OFFSET` assumes a panorama's centre column faces its compass angle. If 360° frames look
-  sideways, adjust it.
+- 360° crops are checked against a real panorama on Greenville Ave: the image centre faces the computed
+  heading, so `PANO_YAW_OFFSET` stays 0.
 - Thumbnail URLs from the API expire after a while. Reload the page if a long-open tab starts failing to
   load images.

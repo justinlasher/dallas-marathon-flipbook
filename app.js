@@ -7,7 +7,7 @@ const MI = 1609.344;
 const OFFICIAL = { full: 42195, half: 21097.5 };        // certified distances (m)
 const STEP = 8;            // station spacing along the GPX line (m)
 const MATCH_R = 20;        // max image distance from the course line (m)
-const HEAD_MAX = 55;       // max angle between a flat photo and the running direction (deg)
+const HEAD_MAX = 40;       // max angle between a flat photo and the running direction (deg); checked against Mapillary's computed heading
 const FPS_CAP = 12;        // max distinct frames shown per second
 const LOOKAHEAD_S = 8;     // seconds of playback to prefetch
 const PANO_FOV = 100;      // horizontal field of view cut from 360° panoramas (deg)
@@ -166,23 +166,53 @@ function readMVT(buf) {
   return layers;
 }
 
+// Verified headings survive reloads: id -> computed heading (null = Mapillary has none).
+const CH_KEY = 'mly_ch_v1', CH_MAX = 40000;
+const knownCh = (() => { try { return new Map(Object.entries(JSON.parse(store.get(CH_KEY) || '{}'))); } catch { return new Map(); } })();
+let saveChTimer = 0;
+function rememberCh(im) {
+  knownCh.delete(im.id); knownCh.set(im.id, im.ch);          // re-insert = most recent last
+  clearTimeout(saveChTimer);
+  saveChTimer = setTimeout(() => {
+    while (knownCh.size > CH_MAX) knownCh.delete(knownCh.keys().next().value);
+    store.set(CH_KEY, JSON.stringify(Object.fromEntries(knownCh)));
+  }, 2000);
+}
+
+// Grid cells (≈50 m) that touch either course. A real z14 tile holds up to ~125,000 photos;
+// only the few thousand near the course are kept.
+const CG = 0.0005;
+const corridor = (() => {
+  const set = new Set();
+  for (const r of Object.values(routes)) for (const s of r.st) {
+    const i = Math.floor(s.lat / CG), j = Math.floor(s.lon / CG);
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) set.add(`${i + a},${j + b}`);
+  }
+  return set;
+})();
+
 function imagesFromTile(buf, tx, ty) {
   const L = readMVT(buf).image;
   if (!L) return [];
   const n = 2 ** TZ, out = [];
+  const zz = v => (v >>> 1) ^ -(v & 1);
+  const num = v => typeof v === 'bigint' ? Number(v) : v;
   for (const F of L.feats) {
-    const pr = {};
-    for (let i = 0; i + 1 < F.tags.length; i += 2) pr[L.keys[F.tags[i]]] = L.values[F.tags[i + 1]];
-    if (pr.id == null) continue;
     // Point geometry: MoveTo(1) with count, then zigzag dx, dy.
     const g = F.geom; if (g.length < 3) continue;
-    const zz = v => (v >>> 1) ^ -(v & 1);
     const px = zz(g[1]), py = zz(g[2]);
     const lon = (tx + px / L.extent) / n * 360 - 180;
     const lat = deg(Math.atan(Math.sinh(Math.PI * (1 - 2 * (ty + py / L.extent) / n))));
-    const num = v => typeof v === 'bigint' ? Number(v) : v;
+    if (!corridor.has(`${Math.floor(lat / CG)},${Math.floor(lon / CG)}`)) continue;
+    const pr = {};
+    for (let i = 0; i + 1 < F.tags.length; i += 2) pr[L.keys[F.tags[i]]] = L.values[F.tags[i + 1]];
+    if (pr.id == null) continue;
     out.push({
-      id: String(pr.id), lat, lon, heading: num(pr.compass_angle) ?? 0, t: num(pr.captured_at),
+      id: String(pr.id), lat, lon,
+      heading: num(pr.compass_angle) ?? 0,   // raw device compass: often wrong, re-checked later (see resolveBatch)
+      ch: knownCh.get(String(pr.id)) ?? null, // Mapillary's computed heading, once looked up
+      q: pr.quality_score != null ? +num(pr.quality_score) : null,
+      t: num(pr.captured_at),
       pano: !!pr.is_pano, seq: pr.sequence_id != null ? String(pr.sequence_id) : null, by: '', url: null,
     });
   }
@@ -245,6 +275,10 @@ function loadImagery(route) {
 }
 
 // Pick one photo per 8 m station: close to the line, facing the running direction, recent, same sequence as the last pick.
+const headingOf = im => im.ch ?? im.heading;
+// A photo is off-course if its true heading (computed when known) points away from the running direction.
+const facesCourse = (im, brg) => im.pano || angDiff(headingOf(im), brg) <= HEAD_MAX;
+
 function buildFrames(route, imgs) {
   const G = 0.0005, grid = new Map();
   route.st.forEach((s, i) => {
@@ -263,16 +297,25 @@ function buildFrames(route, imgs) {
       }
     }
   }
+  route.cands = cands;
+  selectFrames(route);
+}
+
+function selectFrames(route) {
+  const cands = route.cands;
   const now = Date.now(), sel = new Array(route.st.length).fill(null), usedAt = new Map();
   let prevSeq = null, prevId = null;
   route.st.forEach((s, i) => {
     let best = null, bestScore = Infinity;
     for (const { im, d } of cands[i]) {
-      const hd = im.pano ? 0 : angDiff(im.heading, s.brg);
-      if (hd > HEAD_MAX) continue;
+      if (im.bad) continue;                                  // URL lookup failed or image didn't load
+      if (!facesCourse(im, s.brg)) continue;
+      const hd = im.pano ? 0 : angDiff(headingOf(im), s.brg);
       if (usedAt.has(im.id) && im.id !== prevId) continue; // no A-B-A flicker
       const age = (now - (im.t || now)) / 3.15e10;
-      const score = d + hd * 0.12 + age * 1.5 + (im.pano ? 5 : 0) - (im.seq === prevSeq ? 10 : 0);
+      const score = d + hd * 0.12 + age * 1.5 + (im.pano ? 5 : 0) - (im.seq === prevSeq ? 10 : 0)
+        + (1 - (im.q ?? 0.6)) * 8                            // Mapillary's quality score (0–1)
+        + (im.ch == null ? 0 : -2);                           // small nudge toward photos already verified
       if (score < bestScore) { bestScore = score; best = im; }
     }
     sel[i] = best;
@@ -300,7 +343,7 @@ function buildFrames(route, imgs) {
 // Two steps per photo: look up its URL (batched Graph API call), then download it.
 const cache = new Map(); // id -> {el, state: 'resolving'|'loading'|'ok'|'err'}
 let inflight = 0, queue = [], needUrl = [], resolving = 0;
-const MAX_INFLIGHT = 8, BATCH = 50, MAX_RESOLVE = 2;
+const MAX_INFLIGHT = 8, BATCH = 50, MAX_RESOLVE = 4;
 
 function demoCanvas(d) {
   const c = document.createElement('canvas'); c.width = 960; c.height = 540;
@@ -320,18 +363,23 @@ function demoCanvas(d) {
   return c;
 }
 
+// Look up URL + true heading without downloading (used further ahead than downloads).
+function verify(im) {
+  if (!im || im.demo || im.resolved || im.pending) return;
+  im.pending = true; needUrl.push(im); resolveUrls();
+}
 function request(im) {
   if (!im || cache.has(im.id)) return;
   const entry = { el: null, state: 'loading' };
   cache.set(im.id, entry);
   if (im.demo) { entry.el = demoCanvas(im.demo); entry.state = 'ok'; return; }
-  if (im.url) { queue.push([im, entry]); pump(); }
-  else { entry.state = 'resolving'; needUrl.push(im); resolveUrls(); }
+  if (im.resolved) { if (im.url) { queue.push([im, entry]); pump(); } else entry.state = 'err'; }
+  else { entry.state = 'resolving'; verify(im); }
 }
 
 async function resolveBatch(batch) {
   const ids = batch.map(im => im.id).join(',');
-  const fields = 'id,thumb_1024_url,thumb_2048_url,creator';
+  const fields = 'id,thumb_1024_url,thumb_2048_url,creator,computed_compass_angle,camera_type';
   let got = {};
   try {
     const js = await getWithRetry(`${API}/images?image_ids=${ids}&fields=${fields}&access_token=${encodeURIComponent(S.token)}`);
@@ -341,14 +389,47 @@ async function resolveBatch(batch) {
   await Promise.all(batch.filter(im => !got[im.id]).map(async im => {
     try { const o = await getWithRetry(`${API}/${im.id}?fields=${fields}&access_token=${encodeURIComponent(S.token)}`); if (o) got[im.id] = o; } catch { /* stays missing */ }
   }));
+  let changed = false;
   for (const im of batch) {
     const o = got[im.id], entry = cache.get(im.id);
-    if (o) { im.url = im.pano ? (o.thumb_2048_url || o.thumb_1024_url) : (o.thumb_1024_url || o.thumb_2048_url); im.by = o.creator?.username || ''; }
+    im.pending = false; im.resolved = true;
+    if (o) {
+      im.url = im.pano ? (o.thumb_2048_url || o.thumb_1024_url) : (o.thumb_1024_url || o.thumb_2048_url);
+      im.by = o.creator?.username || '';
+      if (o.camera_type === 'spherical' || o.camera_type === 'equirectangular') im.pano = true;
+      im.ch = typeof o.computed_compass_angle === 'number' ? o.computed_compass_angle : im.ch;
+      rememberCh(im);
+    }
+    if (!im.url) { im.bad = true; changed = true; }
+    // Is it still used somewhere it now turns out to face off the course?
+    if (!im.pano && im.ch != null && usedOffCourse(im)) { changed = true; stats.rejected++; if (entry) { entry.state = 'err'; entry.rejected = true; } continue; }
     if (!entry || entry.state !== 'resolving') continue;     // dropped from the window meanwhile
     if (im.url) { entry.state = 'loading'; queue.push([im, entry]); } else entry.state = 'err';
   }
+  if (changed) scheduleReselect();
   pump();
 }
+// Frames using this photo where its true heading points off the course.
+function usedOffCourse(im) {
+  for (const r of Object.values(routes)) {
+    if (!r.frames) continue;
+    for (const f of r.frames) if (f.im === im && !facesCourse(im, f.brg)) return true;
+  }
+  return false;
+}
+// Re-pick photos (cheap: candidates are kept) after lookups revealed bad ones.
+let reselectTimer = 0;
+const stats = { reselects: 0, rejected: 0 };
+function scheduleReselect() {
+  clearTimeout(reselectTimer);
+  reselectTimer = setTimeout(() => {
+    stats.reselects++;
+    for (const r of Object.values(routes)) if (r.cands) selectFrames(r);
+    for (const [id, e] of cache) if (e.rejected) cache.delete(id);
+    drawProfile(); drawMap(); prefetch(true);
+  }, 150);
+}
+
 function resolveUrls() {
   while (resolving < MAX_RESOLVE && needUrl.length) {
     const batch = needUrl.splice(0, BATCH);
@@ -363,13 +444,17 @@ function pump() {
     inflight++;
     const el = new Image();
     el.decoding = 'async';
-    const done = ok => { if (ok) entry.el = el; entry.state = ok ? 'ok' : 'err'; inflight--; pump(); };
+    const done = ok => { if (ok) entry.el = el; else { im.bad = true; scheduleReselect(); } entry.state = ok ? 'ok' : 'err'; inflight--; pump(); };
     el.onload = () => done(true);
     el.onerror = () => done(false);
     el.src = im.url;
   }
 }
-const ready = f => !f || !f.im || cache.get(f.im.id)?.state === 'ok' || cache.get(f.im.id)?.state === 'err';
+const ready = f => {
+  if (!f || !f.im) return true;
+  const e = cache.get(f.im.id);
+  return e?.state === 'ok' || (e?.state === 'err' && !e.rejected);
+};
 
 function trimCache(keep) {
   if (cache.size < 500) return;
@@ -387,16 +472,20 @@ function prefetch(force) {
   const now = performance.now();
   if (!R().frames || (!force && now - lastPrefetch < 250)) return;
   lastPrefetch = now;
-  const keep = new Set(), want = [], step = gridStep();
-  const end = Math.min(R().total, S.pos + Math.max(400, mps() * LOOKAHEAD_S));
-  for (let p = gridPos(S.pos); p <= end; p += step) {
+  const keep = new Set(), want = [], check = [], step = gridStep();
+  const ahead = Math.max(400, mps() * LOOKAHEAD_S);
+  const end = Math.min(R().total, S.pos + ahead), endCheck = Math.min(R().total, S.pos + 2 * ahead);
+  for (let p = gridPos(S.pos); p <= endCheck; p += step) {
     const f = frameAt(p);
-    if (f?.im && !keep.has(f.im.id)) { keep.add(f.im.id); want.push(f.im); }
+    if (!f?.im || keep.has(f.im.id)) continue;
+    keep.add(f.im.id);
+    (p <= end ? want : check).push(f.im);
   }
   // Drop queued (not yet started) downloads that fell out of the window, e.g. after a seek.
   queue = queue.filter(([im]) => { if (keep.has(im.id)) return true; cache.delete(im.id); return false; });
-  needUrl = needUrl.filter(im => { if (keep.has(im.id)) return true; cache.delete(im.id); return false; });
+  needUrl = needUrl.filter(im => { if (keep.has(im.id)) return true; im.pending = false; if (cache.get(im.id)?.state === 'resolving') cache.delete(im.id); return false; });
   for (const im of want) request(im);
+  for (const im of check) verify(im);
   trimCache(keep);
 }
 
@@ -420,9 +509,9 @@ function drawFrame(f, alpha) {
   ctx.globalAlpha = alpha;
   if (f.im.pano) {
     const sw = iw * PANO_FOV / 360, sh = Math.min(ih, sw * H / W);
-    const rel = ((f.brg - f.im.heading + PANO_YAW_OFFSET) % 360 + 540) % 360 - 180;
+    const rel = ((f.brg - headingOf(f.im) + PANO_YAW_OFFSET) % 360 + 540) % 360 - 180;
     let sx = (iw / 2 + rel / 360 * iw - sw / 2 + iw) % iw;
-    const sy = ih / 2 - sh / 2;
+    const sy = Math.max(0, ih / 2 - sh / 2 - ih * 0.05); // tilt up ~9° so the capture car's hood mostly drops out
     const w1 = Math.min(sw, iw - sx);
     ctx.drawImage(el, sx, sy, w1, sh, 0, 0, W * w1 / sw, H);
     if (w1 < sw) ctx.drawImage(el, 0, sy, sw - w1, sh, W * w1 / sw, 0, W * (sw - w1) / sw, H);
@@ -440,7 +529,8 @@ function paint(a) {
 }
 
 function show(f) {
-  if (f === shown) return;
+  if (f?.im && !cache.get(f.im.id)?.el) return;   // failed download: keep the previous picture
+  if (f === shown || (f?.im && f.im === shown?.im)) { shown = f; return; }
   const now = performance.now();
   const fade = now - lastSwap > 250 && !matchMedia('(prefers-reduced-motion: reduce)').matches;
   fadeFrom = fade ? shown : null; fadeT0 = now; lastSwap = now;
@@ -667,7 +757,7 @@ function tick(now) {
   if (r.frames) {
     prefetch(false);
     const want = frameAt(gridPos(S.pos));
-    if (ready(want) && want !== shown) show(want);
+    if (ready(want) && (want?.im !== shown?.im || !shown)) show(want);
     else if (!S.playing) S.buffering = !ready(want);
   }
   if (fadeFrom) { const a = Math.min(1, (now - fadeT0) / 140); paint(a); if (a >= 1) fadeFrom = null; }
@@ -675,6 +765,8 @@ function tick(now) {
 }
 
 // ---------- boot ----------
+// ?debug exposes internals for automated checks (read-only use).
+if (new URLSearchParams(location.search).has('debug')) window.__fb = { routes, S, stats, selectFrames, get shown() { return shown; } };
 initMap();
 renderControls();
 drawProfile();
